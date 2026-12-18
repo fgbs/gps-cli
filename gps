@@ -92,6 +92,36 @@ generate_device_id() {
     echo "${hostname}-${random}-${timestamp}" | md5sum | cut -d' ' -f1 | cut -c1-12
 }
 
+get_gpsd_location() {
+    print_msg "$CYAN" "📡 Getting location from GPSD..." >&2
+
+    # wait for a time-position-velocity report
+    local result=$(gpspipe -x 5 -w | sed -n '/TPV/{p;q}' 2>/dev/null)
+    if [ -n "$result" ]; then
+        local status=$(echo "$result" | jq -r '.class // empty' 2>/dev/null)
+        if [ "$status" = "TPV" ]; then
+            local lat=$(echo "$result" | jq -r '.lat // empty' 2>/dev/null)
+            local lon=$(echo "$result" | jq -r '.lon // empty' 2>/dev/null)
+            local alt=$(echo "$result" | jq -r '.altHAE // empty' 2>/dev/null)
+            local vel=$(echo "$result" | jq -r '.speed // empty' 2>/dev/null)
+            
+            if [ -n "$lat" ] && [ -n "$lon" ] && [ "$lat" != "null" ] && [ "$lon" != "null" ]; then
+                jq -n \
+                    --arg lat "$lat" \
+                    --arg lon "$lon" \
+                    --arg city "$city" \
+                    --arg country "$country" \
+                    --arg ts "$(date -Iseconds)" \
+                    '{latitude: ($lat|tonumber), longitude: ($lon|tonumber), altitude: $alt, velocity: $vel, accuracy: "gps", timestamp: $ts}'
+                return 0
+            fi
+        fi
+    fi
+    
+    print_msg "$RED" "❌ Failed to get GPSD location)" >&2
+    return 1
+}
+
 # Get current location using IP geolocation
 get_ip_location() {
     print_msg "$CYAN" "📡 Getting location from IP address..." >&2
@@ -454,9 +484,16 @@ send_location() {
         return 1
     fi
     
+    local timestamp=$(date +%s)
     local lat=$(echo "$location" | jq -r '.latitude')
     local lon=$(echo "$location" | jq -r '.longitude')
-    local timestamp=$(date +%s)
+    
+    local acc=$(echo "$location" | jq -r '.accuracy')
+    if [ "$acc" = "gps"]; then
+        local alt=$(echo "$location" | jq -r '.altitude')
+        local vel=$(echo "$location" | jq -r '.velocity')
+    fi
+
     
     case "$provider" in
         traccar)
@@ -497,9 +534,11 @@ send_location() {
             local payload=$(jq -n \
                 --arg lat "$lat" \
                 --arg lon "$lon" \
+                --arg alt "$alt" \
+                --arg vel "$vel" \
                 --arg tid "$device_id" \
                 --arg tst "$timestamp" \
-                '{_type: "location", lat: ($lat|tonumber), lon: ($lon|tonumber), tid: $tid, tst: ($tst|tonumber)}')
+                '{_type: "location", lat: ($lat|tonumber), lon: ($lon|tonumber), alt: ($alt|tonumber), vel: ($vel|tonumber), tid: $tid, tst: ($tst|tonumber)}')
             curl -s -X POST "$OWNTRACKS_ENDPOINT" \
                 -u "$OWNTRACKS_USERNAME:$OWNTRACKS_PASSWORD" \
                 -H "Content-Type: application/json" \
@@ -533,6 +572,14 @@ send_location() {
     jq --argjson loc "$location" '.last_location = $loc' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
 }
 
+get_location() {
+    if [ check_gps_hardware() ]; then
+        return $(get_ip_location)
+    fi
+
+    return $(get_gpsd_location)
+}
+
 # Start tracking
 start_tracking() {
     local provider=$(get_config "provider")
@@ -553,18 +600,26 @@ start_tracking() {
     print_msg "$CYAN" "🚀 Starting GPS tracking..."
     
     # Get initial location
-    local location=$(get_ip_location)
+    local location=$(get_location)
     if [ -n "$location" ]; then
         send_location "$location"
-        local city=$(echo "$location" | jq -r '.city')
-        local country=$(echo "$location" | jq -r '.country')
-        print_msg "$GREEN" "✅ Initial location: $city, $country"
+
+        local acc=$(echo "$location" | jq -r '.accuracy')
+        if [ "$acc" = "ip" ]; then
+            local x=$(echo "$location" | jq -r '.city')
+            local y=$(echo "$location" | jq -r '.country')
+        else
+            local x=$(echo "$location" | jq -r '.latitude')
+            local y=$(echo "$location" | jq -r '.longitude')
+        fi
+
+        print_msg "$GREEN" "✅ Initial location: $x, $y"
     fi
     
     # Start background tracking
     (
         while true; do
-            location=$(get_ip_location)
+            location=$(get_location)
             if [ -n "$location" ]; then
                 send_location "$location"
                 log_msg "Location updated: $(echo $location | jq -c .)"
